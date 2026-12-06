@@ -415,10 +415,33 @@ uint8_t Robot::Check()
 
     Basé sur "a-star" de Damian Barczyński : https://github.com/daancode/a-star
 
+    MIT License
+    Copyright (c) 2018 Damian Barczyński
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all
+    copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE.
+
     Modifications par rapport à l'original :
       - lit les murs directement dans la carte du projet (Map) au lieu d'une liste
       - les cases MUR et INCONNUES sont infranchissables
-      - 4 directions seulement (UP, RIGHT, DOWN, LEFT), coût de 1 par pas
+      - 4 directions seulement (UP, RIGHT, DOWN, LEFT)
+      - coût d'un pas = poids du passage entre les deux cases (GetDistance)
+      - mode Dijkstra (H = 0) pour trouver la frontière la plus proche
       - renvoie la liste des directions à suivre, du départ vers l'arrivée
       - renvoie false si aucun chemin n'existe (l'original renvoyait un faux chemin)
       - à score égal, préfère la case la plus proche de l'arrivée
@@ -449,6 +472,7 @@ AStar::Generator::Generator(Map *map_)
     };
 }
 
+// A* : chemin le moins coûteux vers une case connue (retour au départ, victime...)
 bool AStar::Generator::findPath(Vec2i source_, Vec2i target_, std::vector<uint8_t> &path_)
 {
     path_.clear();
@@ -461,13 +485,28 @@ bool AStar::Generator::findPath(Vec2i source_, Vec2i target_, std::vector<uint8_
     if (detectCollision(target_))
         return false;
 
+    return search(source_, &target_, path_, nullptr);
+}
+
+// Dijkstra : chemin vers la frontière utile la moins coûteuse à atteindre
+bool AStar::Generator::findNearestFrontier(Vec2i source_, std::vector<uint8_t> &path_, Vec2i &target_)
+{
+    path_.clear();
+    return search(source_, nullptr, path_, &target_);
+}
+
+bool AStar::Generator::search(Vec2i source_, const Vec2i *target_, std::vector<uint8_t> &path_, Vec2i *reached_)
+{
+    // target_ fourni : A* (H = Manhattan). Sinon : Dijkstra (H = 0)
+    bool dijkstra = (target_ == nullptr);
+
     Node *current = nullptr;
     NodeSet openSet, closedSet;
     openSet.reserve(100);
     closedSet.reserve(100);
 
     Node *start = new Node(source_);
-    start->H = manhattan(source_, target_);
+    start->H = dijkstra ? 0 : manhattan(source_, *target_);
     openSet.push_back(start);
 
     bool found = false;
@@ -490,7 +529,15 @@ bool AStar::Generator::findPath(Vec2i source_, Vec2i target_, std::vector<uint8_
         }
 
         // 2. Arrivée atteinte
-        if (current->coordinates == target_)
+        //    A*       : la case développée est la cible
+        //    Dijkstra : la case développée est une frontière utile (autre que le départ)
+        bool arrive;
+        if (dijkstra)
+            arrive = !(current->coordinates == source_) && isUsefulFrontier(current->coordinates);
+        else
+            arrive = current->coordinates == *target_;
+
+        if (arrive)
         {
             found = true;
             break;
@@ -507,7 +554,8 @@ bool AStar::Generator::findPath(Vec2i source_, Vec2i target_, std::vector<uint8_
             if (detectCollision(newCoordinates) || findNodeOnList(closedSet, newCoordinates))
                 continue;
 
-            uint totalCost = current->G + 1; // 1 pas = coût 1
+            // Coût du pas = poids du passage entre les deux cases
+            uint totalCost = current->G + stepCost(current->coordinates, newCoordinates);
 
             Node *successor = findNodeOnList(openSet, newCoordinates);
             if (successor == nullptr)
@@ -515,12 +563,12 @@ bool AStar::Generator::findPath(Vec2i source_, Vec2i target_, std::vector<uint8_
                 // Nouvelle case découverte
                 successor = new Node(newCoordinates, current, step.dir);
                 successor->G = totalCost;
-                successor->H = manhattan(newCoordinates, target_);
+                successor->H = dijkstra ? 0 : manhattan(newCoordinates, *target_);
                 openSet.push_back(successor);
             }
             else if (totalCost < successor->G)
             {
-                // Chemin plus court trouvé vers une case déjà connue
+                // Chemin moins coûteux trouvé vers une case déjà connue
                 successor->parent = current;
                 successor->move = step.dir;
                 successor->G = totalCost;
@@ -531,6 +579,8 @@ bool AStar::Generator::findPath(Vec2i source_, Vec2i target_, std::vector<uint8_
     // 5. Reconstruire le chemin en remontant les parents, puis le remettre dans l'ordre
     if (found)
     {
+        if (reached_ != nullptr)
+            *reached_ = current->coordinates;
         for (Node *n = current; n->parent != nullptr; n = n->parent)
             path_.push_back(n->move);
         std::reverse(path_.begin(), path_.end());
@@ -540,6 +590,51 @@ bool AStar::Generator::findPath(Vec2i source_, Vec2i target_, std::vector<uint8_
     releaseNodes(closedSet);
 
     return found;
+}
+
+// Poids du passage entre deux cases voisines, lu dans la carte du robot.
+// GetDistance renvoie INFINITY (255) s'il n'y a pas de passage enregistré :
+// on compte alors 1, car la génération des passages oublie la dernière
+// ligne et la dernière colonne intérieures alors que Move() y laisse aller le robot.
+AStar::uint AStar::Generator::stepCost(Vec2i from_, Vec2i to_)
+{
+    uint8_t poids = map->GetDistance((uint8_t)from_.x, (uint8_t)from_.y, (uint8_t)to_.x, (uint8_t)to_.y);
+    // 0xFF = pas de passage (valeur de INFINITY dans cfg.h, écrite en dur pour ne pas
+    // dépendre de l'ordre des #include : <cmath> redéfinit INFINITY en infini flottant)
+    if (poids == 0xFF || poids == 0)
+        return 1;
+    return poids;
+}
+
+// Frontière utile : case marquée frontière, avec au moins une case inconnue
+// (ou hors de la carte du robot) dans son champ de vision 3x3
+bool AStar::Generator::isUsefulFrontier(Vec2i coordinates_)
+{
+    if (coordinates_.x < 0 || coordinates_.y < 0 ||
+        coordinates_.x >= (int)map->GetWidth() || coordinates_.y >= (int)map->GetHeight())
+        return false;
+
+    // Résultat rangé dans une variable : la macro isFrontier n'a pas de parenthèses extérieures
+    bool frontiere = isFrontier(map->GetCaseType((uint8_t)coordinates_.x, (uint8_t)coordinates_.y));
+    if (!frontiere)
+        return false;
+
+    for (int dy = -1; dy <= 1; dy++)
+    {
+        for (int dx = -1; dx <= 1; dx++)
+        {
+            int x = coordinates_.x + dx;
+            int y = coordinates_.y + dy;
+
+            // Hors de la carte du robot : terrain jamais vu
+            if (x < 0 || y < 0 || x >= (int)map->GetWidth() || y >= (int)map->GetHeight())
+                return true;
+
+            if (map->GetCaseType((uint8_t)x, (uint8_t)y) == UNKNOWN_ID)
+                return true;
+        }
+    }
+    return false;
 }
 
 AStar::Node *AStar::Generator::findNodeOnList(NodeSet &nodes_, Vec2i coordinates_)
@@ -576,6 +671,7 @@ AStar::uint AStar::manhattan(Vec2i source_, Vec2i target_)
 
 // ============================================================================
 // A* : chemin le plus court vers une case (ajout Erwan)
+// FindPath etait declaree dans robot.h mais pas encore ecrite
 // ============================================================================
 
 // Cherche le chemin le plus court vers (x, y) dans la carte du robot
@@ -606,4 +702,227 @@ bool Robot::GoTo(uint8_t x, uint8_t y)
 bool Robot::HasPath()
 {
     return !_CurrentPath.empty();
+}
+
+// ============================================================================
+// Dijkstra : frontière la plus proche, en tenant compte des poids (ajout Erwan)
+// FindNearestFrontier etait declaree dans robot.h mais pas encore ecrite
+// ============================================================================
+
+// Cherche la frontière utile la moins coûteuse à atteindre.
+// Remplit _CurrentPath avec le chemin pour y aller.
+// Renvoie sa position (tableau [x, y] à libérer avec delete[]), ou nullptr s'il n'y en a plus.
+uint8_t *Robot::FindNearestFrontier()
+{
+    AStar::Generator generator(&_Map);
+    std::vector<uint8_t> chemin;
+    AStar::Vec2i frontiere;
+
+    if (!generator.findNearestFrontier({_Position[0], _Position[1]}, chemin, frontiere))
+        return nullptr;
+
+    _CurrentPath = chemin;
+
+    uint8_t *position = new uint8_t[2];
+    position[0] = frontiere.x;
+    position[1] = frontiere.y;
+    return position;
+}
+
+bool Robot::GoToNearestFrontier()
+{
+    uint8_t *frontiere = FindNearestFrontier();
+    if (frontiere == nullptr)
+        return false;
+    delete[] frontiere;
+    return true;
+}
+
+// A* vers la base de départ du robot
+bool Robot::ReturnToStart()
+{
+    return FindPath(_StartPoint) != NO_PATH;
+}
+
+bool Robot::IsUsefulFrontier(int x, int y)
+{
+    AStar::Generator generator(&_Map);
+    return generator.isUsefulFrontier({x, y});
+}
+
+// ============================================================================
+// Partage de carte entre deux robots (ajout Erwan)
+// ============================================================================
+
+// Les deux cartes n'ont pas la même origine : chacune commence en 3x3 autour
+// de son robot et s'agrandit à sa façon. On passe par la vraie carte :
+//   position réelle = départ réel - _StartPoint + position dans la carte du robot
+int Robot::ReceiveMap(Robot &other, uint8_t *myStart, uint8_t *otherStart)
+{
+    Map &source = other._Map;
+    int largeurSource = source.GetWidth();
+    int hauteurSource = source.GetHeight();
+
+    // 1. Zone connue de l'autre robot (dans sa carte)
+    int minX = largeurSource, maxX = -1, minY = hauteurSource, maxY = -1;
+    for (int y = 0; y < hauteurSource; y++)
+        for (int x = 0; x < largeurSource; x++)
+            if (removeFrontier(source.GetCaseType(x, y)) != UNKNOWN_ID)
+            {
+                minX = std::min(minX, x);
+                maxX = std::max(maxX, x);
+                minY = std::min(minY, y);
+                maxY = std::max(maxY, y);
+            }
+    if (maxX < 0)
+        return 0; // l'autre ne connaît rien
+
+    // Décalage : case (x, y) de l'autre carte = case (x + dx, y + dy) de ma carte.
+    // Il change quand ma carte s'agrandit vers la gauche ou le haut (_StartPoint bouge).
+    int dx = (otherStart[0] - other._StartPoint[0]) - (myStart[0] - _StartPoint[0]);
+    int dy = (otherStart[1] - other._StartPoint[1]) - (myStart[1] - _StartPoint[1]);
+
+    // 2. Agrandir ma carte pour qu'elle contienne toute la zone connue de l'autre
+    while (minX + dx < 0)
+    {
+        ExtendMap(LEFT);
+        dx++;
+    }
+    while (maxX + dx >= _Map.GetWidth())
+        ExtendMap(RIGHT);
+    while (minY + dy < 0)
+    {
+        ExtendMap(UP);
+        dy++;
+    }
+    while (maxY + dy >= _Map.GetHeight())
+        ExtendMap(DOWN);
+
+    // 3. Recopier les cases que je ne connais pas encore
+    std::vector<AStar::Vec2i> apprises;
+    for (int y = minY; y <= maxY; y++)
+    {
+        for (int x = minX; x <= maxX; x++)
+        {
+            uint8_t valeur = source.GetCaseType(x, y);
+            uint8_t type = removeFrontier(valeur);
+
+            // Inconnue chez l'autre, ou case occupée par un robot (sa vraie valeur n'est pas dans la carte)
+            if (type == UNKNOWN_ID || type == ROBOT_ID)
+                continue;
+
+            int mx = x + dx, my = y + dy;
+            if (_Map.GetCaseType(mx, my) != UNKNOWN_ID)
+                continue; // je la connais déjà : je garde ma version
+
+            _Map.SetCaseType(mx, my, valeur);
+            apprises.push_back({mx, my});
+
+            if (type == VICTIM_ID)
+            {
+                _VictimCount++;
+                uint8_t *pos = new uint8_t[2];
+                pos[0] = mx;
+                pos[1] = my;
+                _VictimPositions.push_back(pos);
+            }
+        }
+    }
+
+    // 4. Recopier les poids des passages (à droite et en bas de chaque case connue)
+    for (int y = minY; y <= maxY; y++)
+    {
+        for (int x = minX; x <= maxX; x++)
+        {
+            if (removeFrontier(source.GetCaseType(x, y)) == UNKNOWN_ID)
+                continue;
+            int mx = x + dx, my = y + dy;
+
+            if (x + 1 < largeurSource)
+            {
+                uint8_t poids = source.GetDistance(x, y, x + 1, y);
+                if (poids != 0xFF && poids != 0 && _Map.GetDistance(mx, my, mx + 1, my) == 0xFF)
+                    _Map.AddNeighbour(mx, my, mx + 1, my, poids);
+            }
+            if (y + 1 < hauteurSource)
+            {
+                uint8_t poids = source.GetDistance(x, y, x, y + 1);
+                if (poids != 0xFF && poids != 0 && _Map.GetDistance(mx, my, mx, my + 1) == 0xFF)
+                    _Map.AddNeighbour(mx, my, mx, my + 1, poids);
+            }
+        }
+    }
+
+    // 5. Une case apprise qui touche encore de l'inconnu devient frontière,
+    //    pour que Dijkstra puisse la viser
+    AStar::Generator generator(&_Map);
+    for (const AStar::Vec2i &c : apprises)
+    {
+        uint8_t valeur = _Map.GetCaseType(c.x, c.y);
+        bool frontiere = isFrontier(valeur);
+        if (frontiere || removeFrontier(valeur) == WALL_ID)
+            continue;
+
+        bool toucheInconnu = false;
+        for (int ey = -1; ey <= 1 && !toucheInconnu; ey++)
+            for (int ex = -1; ex <= 1 && !toucheInconnu; ex++)
+            {
+                int x = c.x + ex, y = c.y + ey;
+                if (x < 0 || y < 0 || x >= _Map.GetWidth() || y >= _Map.GetHeight() ||
+                    _Map.GetCaseType(x, y) == UNKNOWN_ID)
+                    toucheInconnu = true;
+            }
+        if (toucheInconnu)
+            _Map.SetCaseType(c.x, c.y, addFrontier(valeur));
+    }
+
+    return apprises.size();
+}
+
+void Robot::ClearPath()
+{
+    _CurrentPath.clear();
+}
+
+// ============================================================================
+// Stratégie "suivre la frontière" (ajout Erwan)
+// Le robot ne marche que sur des cases frontières utiles voisines.
+// ============================================================================
+uint8_t Robot::FollowFrontier()
+{
+    AStar::Generator generator(&_Map);
+    const uint8_t ordre[4] = {DOWN, RIGHT, UP, LEFT};
+
+    uint8_t meilleure = NO_DIRECTION;
+    int meilleurScore = -1;
+
+    for (uint8_t d : ordre)
+    {
+        int dx, dy;
+        DirectionVector(d, dx, dy);
+        int x = _Position[0] + dx;
+        int y = _Position[1] + dy;
+
+        // La case voisine doit être une frontière utile (connue, pas un mur, avec de l'inconnu autour)
+        if (!generator.isUsefulFrontier({x, y}))
+            continue;
+
+        // Tout droit : on continue le long de la frontière sans hésiter
+        if (d == _LastDirection)
+        {
+            meilleure = d;
+            break;
+        }
+
+        // Sinon, la frontière voisine qui découvre le plus de cases
+        int score = CountUnknown(d);
+        if (score > meilleurScore)
+        {
+            meilleurScore = score;
+            meilleure = d;
+        }
+    }
+
+    _LastDirection = meilleure;
+    return meilleure;
 }

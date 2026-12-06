@@ -158,8 +158,8 @@ void Robot::FillMap(Map *map, uint8_t start_point_x, uint8_t start_point_y)
     for (uint8_t i = 0; i < 3; i++)
         for (uint8_t j = 0; j < 3; j++)
         {
-            if (_Map.GetCaseType(_Position[0] + i - 1, _Position[1] + j - 1) != map->GetCaseType(start_point_x - _StartPoint[0] + _Position[0] + i - 1,
-                                                                                                 start_point_y - _StartPoint[1] + _Position[1] + j - 1))
+            if (removeFrontier(_Map.GetCaseType(_Position[0] + i - 1, _Position[1] + j - 1)) != map->GetCaseType(start_point_x - _StartPoint[0] + _Position[0] + i - 1,
+                                                                                                     start_point_y - _StartPoint[1] + _Position[1] + j - 1))
             {
                 _Map.SetCaseType(_Position[0] + i - 1, _Position[1] + j - 1,
                                  map->GetCaseType(start_point_x - _StartPoint[0] + _Position[0] + i - 1,
